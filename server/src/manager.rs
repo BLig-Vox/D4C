@@ -134,15 +134,6 @@ impl Manager {
             "desktop.create" => {
                 let name = field(p, "name", 256)?;
                 let mut db = self.db.lock().map_err(|_| "Database unavailable")?;
-                if db
-                    .list("desktop")?
-                    .iter()
-                    .filter(|d| d["deleted"] != true)
-                    .count()
-                    >= 16
-                {
-                    return Err("Desktop limit reached (16)".into());
-                }
                 let d = db.create_desktop(name)?;
                 drop(db);
                 self.launch(d, "prepare")
@@ -495,6 +486,38 @@ fn input(p: &Value) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seventeenth_desktop_can_be_created() {
+        let mut db = Store::memory();
+        for number in 0..16 {
+            db.create_desktop(&format!("Desktop {number}")).unwrap();
+        }
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let runtime = Runtime::new(root.clone()).unwrap();
+        // Prevent the background prepare from provisioning a real desktop.
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::File::create(&root).unwrap();
+        let manager = Manager {
+            db: Arc::new(Mutex::new(db)),
+            runtime: Arc::new(runtime),
+            busy: Default::default(),
+        };
+        let created = manager.dispatch(
+            &Actor::Human("test-client".into()),
+            "desktop.create",
+            &json!({"name":"Extra desktop"}),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !manager.busy.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "Prepare did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::fs::remove_file(root).unwrap();
+        assert_eq!(created.unwrap()["name"], "Extra desktop");
+        assert_eq!(manager.db.lock().unwrap().list("desktop").unwrap().len(), 17);
+    }
+
     #[test]
     fn fifth_desktop_can_start() {
         let mut db = Store::memory();
