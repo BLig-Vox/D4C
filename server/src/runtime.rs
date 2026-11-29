@@ -198,14 +198,22 @@ impl Runtime {
                 response.chars().take(1000).collect::<String>()
             ));
         }
-        let inspect: Value =
-            serde_json::from_str(&command("podman", &["inspect", &format!("d4c-{id}")])?)
-                .map_err(|e| e.to_string())?;
-        if inspect[0]["HostConfig"]["Memory"] != -1 || inspect[0]["HostConfig"]["MemorySwap"] != -1
-        {
+        // Keep the output small: command waits for exit before reading its pipes.
+        let inspect = command(
+            "podman",
+            &[
+                "inspect",
+                "--format",
+                "[{{.HostConfig.Memory}},{{.HostConfig.MemorySwap}},{{.State.Pid}}]",
+                &format!("d4c-{id}"),
+            ],
+        )?;
+        let (memory, swap, pid): (i64, i64, u64) =
+            serde_json::from_str(&inspect).map_err(|e| e.to_string())?;
+        if memory != -1 || swap != -1 {
             return Err("Podman did not persist unlimited desktop memory".into());
         }
-        if let Some(pid) = inspect[0]["State"]["Pid"].as_u64().filter(|pid| *pid > 0) {
+        if pid > 0 {
             let membership =
                 fs::read_to_string(format!("/proc/{pid}/cgroup")).map_err(|e| e.to_string())?;
             let relative = membership
