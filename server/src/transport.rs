@@ -159,6 +159,8 @@ pub fn serve(manager: Manager, config: &Value) -> Result<()> {
     }
     Ok(())
 }
+const CODEX_CLIENT_FRAME_LIMIT: usize = 16 << 20;
+
 fn send(socket: &mut Socket, value: Value) -> Result<()> {
     crate::wire::send(socket, Message::Text(value.to_string().into())).map_err(|e| e.to_string())
 }
@@ -302,8 +304,8 @@ fn codex(mut client: Socket, path: &Path, manager: &Manager) -> Result<()> {
         .set_read_timeout(tick)
         .map_err(timeout)?;
     client.set_config(|cfg| {
-        cfg.max_frame_size = Some(16 << 20);
-        cfg.max_message_size = Some(16 << 20);
+        cfg.max_frame_size = Some(CODEX_CLIENT_FRAME_LIMIT);
+        cfg.max_message_size = Some(CODEX_CLIENT_FRAME_LIMIT);
     });
     let mut heartbeat = Heartbeat::new();
     let mut history_requests = HashMap::new();
@@ -396,7 +398,14 @@ fn codex(mut client: Socket, path: &Path, manager: &Manager) -> Result<()> {
                     } else {
                         None
                     };
-                    if project_chat_media(&manager.runtime.root, &mut req, thread.as_deref()) {
+                    let projected =
+                        project_chat_media(&manager.runtime.root, &mut req, thread.as_deref());
+                    if thread.is_some() {
+                        crate::wire::send(&mut client, history_frame(&req))
+                            .map_err(|e| e.to_string())?;
+                        continue;
+                    }
+                    if projected {
                         send(&mut client, req)?;
                         continue;
                     }
@@ -412,7 +421,17 @@ fn codex(mut client: Socket, path: &Path, manager: &Manager) -> Result<()> {
     }
 }
 
-// Put attachment metadata on the wire while retaining the original Codex transcript.
+fn history_frame(response: &Value) -> Message {
+    let text = response.to_string();
+    if text.len() <= CODEX_CLIENT_FRAME_LIMIT {
+        return Message::Text(text.into());
+    }
+    let error = json!({"id":response["id"],"error":{"code":-32000,
+        "message":"A turn in this chat exceeds the history size limit."}});
+    Message::Text(error.to_string().into())
+}
+
+// Project tool previews and attachment metadata without changing the Codex transcript.
 fn project_chat_media(root: &Path, response: &mut Value, thread: Option<&str>) -> bool {
     if response["method"] == "item/completed"
         && let Some(params) = response.get_mut("params").and_then(Value::as_object_mut)
@@ -918,6 +937,31 @@ mod ipc_tests {
         updates.advance(&resize, &mut session).unwrap();
         peer.read_exact(&mut request).unwrap();
         assert_eq!(request, [3, 0, 0, 0, 0, 0, 0, 32, 0, 24]);
+    }
+
+    #[test]
+    fn oversized_command_output_keeps_history_and_cursor_usable() {
+        let output = "🛠".repeat(4_500_000);
+        let mut history = json!({"id":"history","result":{"data":[{"id":"turn","items":[
+            {"id":"command","type":"commandExecution","aggregatedOutput":output},
+            {"id":"reply","type":"agentMessage","text":"Still here"}
+        ]}],"nextCursor":"older"}});
+        assert!(history.to_string().len() > CODEX_CLIENT_FRAME_LIMIT);
+        let fallback: Value =
+            serde_json::from_str(history_frame(&history).to_text().unwrap()).unwrap();
+        assert_eq!(fallback["id"], "history");
+        assert_eq!(fallback["error"]["code"], -32000);
+        assert!(project_chat_media(Path::new("."), &mut history, None));
+        let preview = history["result"]["data"][0]["items"][0]["aggregatedOutput"]
+            .as_str()
+            .unwrap();
+        assert!(preview.len() < 2100);
+        assert!(preview.ends_with("[Output truncated]"));
+        assert_eq!(
+            history["result"]["data"][0]["items"][1]["text"],
+            "Still here"
+        );
+        assert_eq!(history["result"]["nextCursor"], "older");
     }
 
     #[test]

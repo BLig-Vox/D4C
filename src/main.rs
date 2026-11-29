@@ -217,6 +217,7 @@ struct D4c {
     focus_composer: bool,
     history_request: Option<(String, String)>,
     history_loading: bool,
+    history_error: String,
     history_dirty: bool,
     older_cursor: Option<String>,
     history_initialized: bool,
@@ -364,6 +365,7 @@ impl D4c {
             focus_composer: false,
             history_request: None,
             history_loading: false,
+            history_error: String::new(),
             history_dirty: false,
             older_cursor: None,
             history_initialized: false,
@@ -1059,6 +1061,7 @@ impl D4c {
         }
         if self.session == old {
             self.session = new.into();
+            self.history_error.clear();
             self.servers.select(&self.url, new);
             self.history_request = None;
             self.older_request = None;
@@ -1164,6 +1167,7 @@ impl D4c {
         media::reset();
         self.session = key;
         self.history_dirty = false;
+        self.history_error.clear();
         let draft = self.drafts.remove(&self.session).unwrap_or_default();
         self.input = draft.input;
         if self.input.is_empty() {
@@ -1262,14 +1266,25 @@ impl D4c {
         self.rpc("question.list", json!({}));
     }
     fn request_selected_history(&mut self) {
-        if !self.session.starts_with("draft:") {
-            if let Some(id) = self.rpc(
-                "chat.history",
-                json!({"sessionKey":self.session,"limit":100,"toolResultMaxChars":2000}),
-            ) {
-                self.history_request = Some((id, self.session.clone()));
-                self.history_loading = self.messages.is_empty();
-            }
+        if self.session.starts_with("draft:")
+            || self.history_request.is_some()
+            || !self.history_error.is_empty()
+        {
+            return;
+        }
+        if let Some(id) = self.rpc(
+            "chat.history",
+            json!({"sessionKey":self.session,"limit":100,"toolResultMaxChars":2000}),
+        ) {
+            self.history_request = Some((id, self.session.clone()));
+            self.history_loading = self.messages.is_empty();
+            self.history_dirty = false;
+        }
+    }
+    fn retry_history(&mut self) {
+        if self.connected {
+            self.history_error.clear();
+            self.request_selected_history();
         }
     }
     fn hydrate_chat(&mut self) {
@@ -1324,8 +1339,13 @@ impl D4c {
                     self.permission_request = None;
                     self.command_request = None;
                     self.rename_pending = None;
-                    self.history_request = None;
-                    self.older_request = None;
+                    if self.history_request.take().is_some() {
+                        self.history_error = format!("History load interrupted: {}", self.status);
+                    }
+                    if self.older_request.take().is_some() {
+                        self.older_error =
+                            "Earlier messages could not load before disconnecting.".into();
+                    }
                     self.history_loading = false;
                     self.cron.disconnected();
                 }
@@ -1664,6 +1684,10 @@ impl D4c {
                         {
                             self.history_request = None;
                             self.history_loading = false;
+                            self.history_error = v["error"]["message"]
+                                .as_str()
+                                .unwrap_or("Could not load chat history")
+                                .into();
                         }
 
                         if self
@@ -2325,14 +2349,8 @@ impl D4c {
         }
     }
     fn reconcile_history(&mut self) {
-        if self.connected && self.history_dirty && !self.running && self.history_request.is_none() {
-            if let Some(id) = self.rpc(
-                "chat.history",
-                json!({"sessionKey":self.session,"limit":100,"toolResultMaxChars":2000}),
-            ) {
-                self.history_dirty = false;
-                self.history_request = Some((id, self.session.clone()));
-            }
+        if self.connected && self.history_dirty && !self.running {
+            self.request_selected_history();
         }
     }
     fn sync_drafts(&mut self) {
@@ -4185,27 +4203,7 @@ impl D4c {
                     self.workspace_ui(ui);
                 } else if self.settings_open {
                     self.settings_ui(ui);
-                } else if !self.connected && self.messages.is_empty() && !self.session.starts_with("draft:") {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(if self.gateway.is_some() || self.status == "Connecting…" { "Connecting" } else { "Offline" }).weak());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Settings").clicked() { self.settings_open = true; }
-                            if ui.small_button("Retry").clicked() { self.reconnect(ui.ctx()); }
-                        });
-                    });
-                    ui.add_space(20.0);
-                    loading_conversation(ui);
-                    if self.status != "Not connected" {
-                        egui::CollapsingHeader::new("Connection details").show(ui, |ui| { ui.label(&self.status); });
-                    }
                 } else {
-                    if !self.connected {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Reconnecting").small().weak());
-                            if ui.small_button("Retry").clicked() { self.reconnect(ui.ctx()); }
-                        });
-                        loading_bar(ui, ui.available_width().min(180.0), 3.0);
-                    }
                     if ui.input(|i| i.viewport().focused.unwrap_or(false)) && !self.history_loading
                     {
                         self.center.read(Some(&self.session));
@@ -4215,6 +4213,21 @@ impl D4c {
                         .show(ui, |ui| {
                             self.composer(ui);
                         });
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(ui.spacing().interact_size.y);
+                        if !self.connected {
+                            let status = if self.gateway.is_some() { "Reconnecting…" } else { "Offline" };
+                            ui.label(egui::RichText::new(status).small().weak()).on_hover_text(&self.status);
+                            if ui.small_button("Retry connection").clicked() {
+                                self.reconnect(ui.ctx());
+                            }
+                        } else if !self.history_error.is_empty() {
+                            ui.label("Could not load chat history").on_hover_text(&self.history_error);
+                            if ui.small_button("Retry history").clicked() {
+                                self.retry_history();
+                            }
+                        }
+                    });
                     let mut load_older = false;
                     let mut message_scroll = egui::ScrollArea::vertical()
                         .id_salt(("messages", &self.session))
@@ -4236,6 +4249,7 @@ impl D4c {
                             let mut cards = self.questions.cards_by_anchor(&self.session, &message_ids);
                             if self.messages.is_empty()
                                 && !self.history_loading
+                                && self.history_error.is_empty()
                                 && cards.is_empty()
                             {
                                 ui.add_space((ui.available_height() * 0.25).max(24.0));
@@ -5269,6 +5283,34 @@ mod composer_tests {
             }
         }
     }
+    #[test]
+    fn reconnect_does_not_replay_failed_history_or_clear_draft() {
+        let mut app = D4c::default();
+        let (out, commands) = std::sync::mpsc::channel();
+        let (events, incoming) = std::sync::mpsc::channel();
+        app.gateway = Some(gateway::test_gateway(out, incoming));
+        app.session = "chat".into();
+        app.input = "is it done?".into();
+        app.connected = true;
+        app.activate_chat();
+        assert!(commands.try_iter().any(|r| r["method"] == "chat.history"));
+        events
+            .send(gateway::Event::Error("Space limit exceeded".into()))
+            .unwrap();
+        events
+            .send(gateway::Event::Status("Connected".into()))
+            .unwrap();
+        app.events(&egui::Context::default());
+        app.reconcile_history();
+        assert!(app.connected);
+        assert!(!app.history_loading);
+        assert_eq!(app.input, "is it done?");
+        assert!(commands.try_iter().all(|r| r["method"] != "chat.history"));
+        app.retry_history();
+        assert!(app.history_error.is_empty());
+        assert_eq!(commands.try_recv().unwrap()["method"], "chat.history");
+    }
+
     #[test]
     fn cold_chat_requests_history_before_resume_and_discovery() {
         let mut app = D4c::default();

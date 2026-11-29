@@ -281,6 +281,16 @@ fn project_reply(root: &Path, thread: &str, item: &mut Value) -> bool {
 }
 
 pub fn project_item(root: &Path, item: &mut Value, thread: Option<&str>) -> bool {
+    // Only change the wire copy; the full output stays in the Codex transcript.
+    const OUTPUT_PREVIEW_BYTES: usize = 2000;
+    if item["type"] == "commandExecution"
+        && let Some(output) = item["aggregatedOutput"].as_str()
+        && output.len() > OUTPUT_PREVIEW_BYTES
+    {
+        let end = output.floor_char_boundary(OUTPUT_PREVIEW_BYTES);
+        item["aggregatedOutput"] = json!(format!("{}\n[Output truncated]", &output[..end]));
+        return true;
+    }
     if item["type"] == "agentMessage" {
         return thread.is_some_and(|thread| project_reply(root, thread, item));
     }
