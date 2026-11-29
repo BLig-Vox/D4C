@@ -457,6 +457,25 @@ fn project_chat_media(root: &Path, response: &mut Value, thread: Option<&str>) -
             .into_iter()
             .flatten()
         {
+            if thread.is_some() && item["type"] == "commandExecution" {
+                // D4C renders the command and its output, not Codex's parsed
+                // actions, which can include a second copy of the whole script.
+                if item["commandActions"]
+                    .as_array()
+                    .is_some_and(|actions| !actions.is_empty())
+                {
+                    item["commandActions"] = json!([]);
+                    changed = true;
+                }
+                const COMMAND_PREVIEW_BYTES: usize = 2000;
+                if let Some(command) = item["command"].as_str()
+                    && command.len() > COMMAND_PREVIEW_BYTES
+                {
+                    let end = command.floor_char_boundary(COMMAND_PREVIEW_BYTES);
+                    item["command"] = json!(format!("{}\n[Command truncated]", &command[..end]));
+                    changed = true;
+                }
+            }
             changed |= crate::chat_media::project_item(root, item, thread);
         }
     }
@@ -962,6 +981,32 @@ mod ipc_tests {
             "Still here"
         );
         assert_eq!(history["result"]["nextCursor"], "older");
+    }
+
+    #[test]
+    fn large_command_scripts_do_not_block_history() {
+        let script = "🛠".repeat(2_200_000);
+        let mut history = json!({"id":"history","result":{"data":[{"id":"turn","items":[
+            {"id":"command","type":"commandExecution","command":script,
+                "commandActions":[{"type":"unknown","command":script}],"aggregatedOutput":"done"},
+            {"id":"reply","type":"agentMessage","text":"Still here"}
+        ]}],"nextCursor":"older"}});
+
+        assert!(project_chat_media(
+            Path::new("."),
+            &mut history,
+            Some("thread")
+        ));
+        let response: Value =
+            serde_json::from_str(history_frame(&history).to_text().unwrap()).unwrap();
+        let items = &response["result"]["data"][0]["items"];
+        let command = items[0]["command"].as_str().unwrap();
+        assert!(command.len() < 2100);
+        assert!(command.ends_with("[Command truncated]"));
+        assert_eq!(items[0]["commandActions"], json!([]));
+        assert_eq!(items[0]["aggregatedOutput"], "done");
+        assert_eq!(items[1]["text"], "Still here");
+        assert_eq!(response["result"]["nextCursor"], "older");
     }
 
     #[test]
